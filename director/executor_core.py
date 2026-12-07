@@ -34,6 +34,7 @@ from .audio_export import (
     AUDIO_MODE_SOURCE,
     empty_audio_dict,
     resolve_audio_mode,
+    resolve_segment_audio_mode,
 )
 from .segment_runtime import (
     frames_label,
@@ -469,6 +470,13 @@ def execute_director_plan_core(
         from .h3_motion_context import external_motion_context_node
 
         external_motion_context_node()
+    if any(getattr(seg, "remake_enabled", False) for seg in all_segments):
+        from .viggle_remake import chained_model_stamp
+
+        model_stamp = chained_model_stamp(model)
+        for seg in all_segments:
+            if getattr(seg, "remake_enabled", False):
+                seg.remake_model_stamp = model_stamp
     # Drop caches for deleted/shortened timelines. Use every segment index (not
     # run_indices): unselected「选择运行」slots still fill merge/export from disk.
     prune_segment_cache(node_id, [seg.index for seg in all_segments])
@@ -553,6 +561,13 @@ def execute_director_plan_core(
         reports.append("Audio: source — skip audio VAE decode, use original timeline audio.")
     else:
         reports.append("Audio: generate — decode MiniMax H3 AV latent audio.")
+    group_audio = []
+    for seg in all_segments:
+        chosen = resolve_segment_audio_mode(plan, seg)
+        origin = "group" if getattr(seg, "audio_override", False) else "global"
+        group_audio.append(f"#{seg.timeline_index + 1}={chosen} ({origin})")
+    if group_audio:
+        reports.append("Audio groups: " + ", ".join(group_audio) + ".")
     selected_ui = ext_meta.get("selected")
     if selected_ui is not None:
         selected_set = {int(x) for x in selected_ui}
@@ -627,6 +642,8 @@ def execute_director_plan_core(
         seg, *, progress_index: int
     ) -> tuple[torch.Tensor, dict[str, Any] | None, torch.Tensor, torch.Tensor]:
         nonlocal held_for_confirmation
+        audio_mode = resolve_segment_audio_mode(plan, seg)
+        decode_audio = audio_mode == AUDIO_MODE_GENERATE
         if seg.task_key not in SUPPORTED_TASK_KEYS:
             raise ValueError(
                 f"Task '{seg.task_key}' is not supported on MiniMax H3 Director. "
@@ -634,6 +651,83 @@ def execute_director_plan_core(
             )
 
         ui_idx = seg.timeline_index
+        if seg.task_key == "v2v" and bool(getattr(seg, "remake_enabled", False)):
+            from .viggle_remake import run_v2v_remake_segment
+
+            remake_meta = {
+                "frames_label": frames_label(seg),
+                "task_key": seg.task_key,
+                "timeline_segment_index": ui_idx,
+                "timeline_segment_total": timeline_seg_total,
+            }
+            report_director_progress(
+                progress_node_id, segment_index=progress_index, segment_total=seg_total,
+                phase="sample", phase_value=0, phase_max=1, **remake_meta,
+            )
+
+            def _remake_progress(done: float) -> None:
+                report_director_progress(
+                    progress_node_id, segment_index=progress_index, segment_total=seg_total,
+                    phase="sample", phase_value=float(done), phase_max=1, **remake_meta,
+                )
+
+            t_remake = time.perf_counter()
+            chunk, audio_dict, remake_note = run_v2v_remake_segment(
+                plan, seg, model=model, vae=vae, audio_vae=audio_vae, clip=clip, seed=seed,
+                on_progress=_remake_progress,
+            )
+            report_director_progress(
+                progress_node_id, segment_index=progress_index, segment_total=seg_total,
+                phase="sample", phase_value=1, phase_max=1, **remake_meta,
+            )
+            remake_s = time.perf_counter() - t_remake
+            pre_chunk = chunk
+            pre_face_chunk = chunk
+            handoff = {
+                "trim_frames": 0,
+                "export_frames": int(chunk.shape[0]),
+                "sample_frames": int(chunk.shape[0]),
+                "official_mc_length": False,
+            }
+            if isinstance(audio_dict, dict) and audio_dict.get("waveform") is not None:
+                completed_audios[seg.index] = audio_dict
+            write_cache = _segment_disk_cache_needed(
+                plan,
+                timeline_seg_total=timeline_seg_total,
+                will_refine=False,
+                hold_after_first=False,
+            )
+            if write_cache:
+                save_segment_cache(
+                    node_id, seg, plan, chunk, handoff=handoff,
+                    audio=audio_dict if isinstance(audio_dict, dict) else None,
+                )
+            completed_outputs[seg.index] = chunk
+            completed_pre_refine[seg.index] = pre_chunk
+            completed_pre_face[seg.index] = pre_face_chunk
+            completed_refine_passes[seg.index] = []
+            completed_av_handoff[seg.index] = handoff
+            segment_export_lengths[seg.index] = int(chunk.shape[0])
+            mp4_paths = maybe_export_segment_mp4s(
+                mp4_run_dir, plan, seg,
+                chunk,
+                audio_dict if isinstance(audio_dict, dict) else None,
+            )
+            for mp4_path in mp4_paths:
+                reports.append(
+                    f"Segment {ui_idx + 1}/{timeline_seg_total}: "
+                    f"{mp4_export_kind(mp4_path)} saved → {mp4_path}"
+                )
+            if clear_vram_between_segments and progress_index < seg_total - 1:
+                cleanup_segment_vram(enabled=True)
+            reports.append(
+                f"Segment {ui_idx + 1}/{timeline_seg_total}: {remake_note} ({remake_s:.1f}s)"
+            )
+            log.info(
+                "MiniMax H3 Director segment %d/%d remake done (%d frames)",
+                ui_idx + 1, timeline_seg_total, int(chunk.shape[0]),
+            )
+            return chunk, audio_dict, pre_chunk, pre_face_chunk
         seg_model = model
         seg_lora_label = describe_lora_rows(getattr(seg, "loras", None))
         if seg_lora_label:
@@ -1689,6 +1783,11 @@ def execute_director_plan_core(
             f"({target_len} frames, seed={seed}"
             f"{', ' + refine_note if refine_note else ''})"
         )
+        if not decode_audio:
+            reports.append(
+                f"Segment {ui_idx + 1}/{timeline_seg_total}: "
+                f"audio {audio_mode} — skip audio VAE."
+            )
         reports.append(
             f"Segment {ui_idx + 1} timing: "
             f"cond={cond_s:.1f}s sample={sample_s:.1f}s decode={decode_s:.1f}s "
